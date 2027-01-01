@@ -21,6 +21,7 @@ app.use(
       "http://localhost:5173",
       "http://localhost:5174",
       "https://satyajit-ghosh.netlify.app",
+      // Add your preview/custom domain here if needed
     ],
     methods: ["GET", "POST", "PUT", "DELETE"],
     credentials: true,
@@ -32,20 +33,38 @@ const MONGODB_URI = process.env.MONGODB_URI;
 const DB_NAME = "marathonDB";
 const client = new MongoClient(MONGODB_URI);
 let eventsCollection;
+let visitorsCollection;
+let connectPromise = null;
 
 async function connectDB() {
-  if (!eventsCollection) {
-    try {
-      await client.connect();
-      const db = client.db(DB_NAME);
-      eventsCollection = db.collection("events");
-      console.log("✅ MongoDB connected");
-    } catch (err) {
-      console.error("❌ MongoDB connection error:", err);
-    }
+  if (eventsCollection && visitorsCollection) return;
+  if (!connectPromise) {
+    connectPromise = client
+      .connect()
+      .then(() => {
+        const db = client.db(DB_NAME);
+        eventsCollection = db.collection("events");
+        visitorsCollection = db.collection("visitors");
+        console.log("✅ MongoDB connected");
+      })
+      .catch((err) => {
+        connectPromise = null;
+        console.error("❌ MongoDB connection error:", err);
+        throw err;
+      });
   }
+  await connectPromise;
 }
-await connectDB();
+
+// Ensure DB is ready before handling /api routes (safe for Vercel cold starts)
+app.use("/api", async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch {
+    res.status(500).json({ error: "Database connection failed" });
+  }
+});
 
 // ---- Admin middleware ----
 function adminAuth(req, res, next) {
@@ -56,10 +75,51 @@ function adminAuth(req, res, next) {
   next();
 }
 
-// ---- Helper: sort by date ----
+// ---- Helpers ----
 function sortByDateAscending(arr) {
   return arr.sort((a, b) => new Date(a.date) - new Date(b.date));
 }
+
+function parseObjectId(id, res) {
+  if (!ObjectId.isValid(id)) {
+    res.status(400).json({ error: "Invalid event ID" });
+    return null;
+  }
+  return new ObjectId(id);
+}
+
+// ----------------- VISITOR COUNTER ROUTES -----------------
+
+// Increment & return total visitor count (call once per browser session)
+app.post("/api/visitors/hit", async (req, res) => {
+  try {
+    const result = await visitorsCollection.findOneAndUpdate(
+      { key: "site_total" },
+      {
+        $inc: { count: 1 },
+        $set: { updatedAt: new Date() },
+      },
+      { upsert: true, returnDocument: "after" }
+    );
+    // Compatible with both mongodb v4/v5 ({ value }) and v6+ (doc directly)
+    const doc = result?.value ?? result;
+    res.json({ count: doc?.count ?? 0 });
+  } catch (err) {
+    console.error("Error updating visitor count:", err);
+    res.status(500).json({ error: "Failed to update visitor count" });
+  }
+});
+
+// Read current visitor count without incrementing
+app.get("/api/visitors", async (req, res) => {
+  try {
+    const doc = await visitorsCollection.findOne({ key: "site_total" });
+    res.json({ count: doc?.count ?? 0 });
+  } catch (err) {
+    console.error("Error fetching visitor count:", err);
+    res.status(500).json({ error: "Failed to fetch visitor count" });
+  }
+});
 
 // ----------------- PUBLIC ROUTES -----------------
 
@@ -67,17 +127,21 @@ function sortByDateAscending(arr) {
 app.post("/api/events", async (req, res) => {
   try {
     const payload = req.body;
+    const now = new Date();
     const doc = {
       ...payload,
       isApproved: false,
       pendingAction: "create",
       pendingData: payload,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      requestedAt: new Date(), // ✅ Save request date
+      createdAt: now,
+      updatedAt: now,
+      requestedAt: now, // ✅ Save request date
     };
     const result = await eventsCollection.insertOne(doc);
-    res.json({ message: "⚡ Event submitted — pending admin approval", id: result.insertedId });
+    res.json({
+      message: "⚡ Event submitted — pending admin approval",
+      id: result.insertedId,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Failed to submit event" });
@@ -97,16 +161,19 @@ app.get("/api/events", async (req, res) => {
 
 // Update Event (pending approval)
 app.put("/api/events/:id", async (req, res) => {
+  const objectId = parseObjectId(req.params.id, res);
+  if (!objectId) return;
+
   try {
-    const { id } = req.params;
+    const now = new Date();
     await eventsCollection.updateOne(
-      { _id: new ObjectId(id) },
+      { _id: objectId },
       {
         $set: {
           pendingAction: "update",
           pendingData: req.body,
-          updatedAt: new Date(),
-          requestedAt: new Date(), // ✅ Save request date
+          updatedAt: now,
+          requestedAt: now, // ✅ Save request date
         },
       }
     );
@@ -119,15 +186,18 @@ app.put("/api/events/:id", async (req, res) => {
 
 // Request Delete (pending approval)
 app.delete("/api/events/:id/request", async (req, res) => {
+  const objectId = parseObjectId(req.params.id, res);
+  if (!objectId) return;
+
   try {
-    const { id } = req.params;
+    const now = new Date();
     await eventsCollection.updateOne(
-      { _id: new ObjectId(id) },
+      { _id: objectId },
       {
         $set: {
           pendingAction: "delete",
-          updatedAt: new Date(),
-          requestedAt: new Date(), // ✅ Save request date
+          updatedAt: now,
+          requestedAt: now, // ✅ Save request date
         },
       }
     );
@@ -149,25 +219,31 @@ app.get("/api/events/pending", adminAuth, async (req, res) => {
       .toArray();
     res.json(pendings);
   } catch (err) {
+    console.error(err);
     res.status(500).json({ error: "Failed to fetch pending events" });
   }
 });
 
 // Approve Pending Event
 app.put("/api/events/:id/approve", adminAuth, async (req, res) => {
+  const objectId = parseObjectId(req.params.id, res);
+  if (!objectId) return;
+
   try {
-    const { id } = req.params;
-    const event = await eventsCollection.findOne({ _id: new ObjectId(id) });
+    const event = await eventsCollection.findOne({ _id: objectId });
     if (!event) return res.status(404).json({ error: "Not found" });
 
     const { pendingAction, pendingData } = event;
 
     if (pendingAction === "create" || pendingAction === "update") {
+      const safeData = { ...(pendingData || {}) };
+      delete safeData._id;
+
       await eventsCollection.updateOne(
-        { _id: new ObjectId(id) },
+        { _id: objectId },
         {
           $set: {
-            ...pendingData,
+            ...safeData,
             isApproved: true,
             pendingAction: null,
             pendingData: null,
@@ -177,7 +253,7 @@ app.put("/api/events/:id/approve", adminAuth, async (req, res) => {
       );
       return res.json({ message: "✅ Action approved" });
     } else if (pendingAction === "delete") {
-      await eventsCollection.deleteOne({ _id: new ObjectId(id) });
+      await eventsCollection.deleteOne({ _id: objectId });
       return res.json({ message: "🚫 Event deleted" });
     }
 
@@ -190,22 +266,25 @@ app.put("/api/events/:id/approve", adminAuth, async (req, res) => {
 
 // Reject Pending Event
 app.delete("/api/events/:id/reject", adminAuth, async (req, res) => {
+  const objectId = parseObjectId(req.params.id, res);
+  if (!objectId) return;
+
   try {
-    const { id } = req.params;
-    const event = await eventsCollection.findOne({ _id: new ObjectId(id) });
+    const event = await eventsCollection.findOne({ _id: objectId });
     if (!event) return res.status(404).json({ error: "Not found" });
 
     if (event.pendingAction === "create") {
-      await eventsCollection.deleteOne({ _id: new ObjectId(id) });
+      await eventsCollection.deleteOne({ _id: objectId });
       return res.json({ message: "❌ Create rejected — removed" });
     } else {
       await eventsCollection.updateOne(
-        { _id: new ObjectId(id) },
+        { _id: objectId },
         { $set: { pendingAction: null, pendingData: null, updatedAt: new Date() } }
       );
       return res.json({ message: "❌ Pending request rejected" });
     }
   } catch (err) {
+    console.error(err);
     res.status(500).json({ error: "Failed to reject pending action" });
   }
 });
@@ -245,14 +324,14 @@ async function refreshStravaToken() {
 // ✅ Fetch Activities
 app.get("/api/strava/activities", async (req, res) => {
   try {
-    let response = await fetch(`https://www.strava.com/api/v3/athlete/activities?per_page=50`, {
+    let response = await fetch("https://www.strava.com/api/v3/athlete/activities?per_page=50", {
       headers: { Authorization: `Bearer ${STRAVA_ACCESS_TOKEN}` },
     });
 
     // If token expired
     if (response.status === 401) {
       await refreshStravaToken();
-      response = await fetch(`https://www.strava.com/api/v3/athlete/activities?per_page=50`, {
+      response = await fetch("https://www.strava.com/api/v3/athlete/activities?per_page=50", {
         headers: { Authorization: `Bearer ${STRAVA_ACCESS_TOKEN}` },
       });
     }
@@ -269,8 +348,6 @@ app.get("/api/strava/activities", async (req, res) => {
     res.status(500).json({ error: "Failed to fetch Strava activities" });
   }
 });
-
-
 
 // Health check
 app.get("/", (req, res) => res.send("🎯 Marathon API is running..."));
