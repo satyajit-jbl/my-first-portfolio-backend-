@@ -21,6 +21,7 @@ app.use(
       "http://localhost:5173",
       "http://localhost:5174",
       "https://satyajit-ghosh.netlify.app",
+      "https://aistudio.google.com/apps/141dc54a-86ff-447d-a45c-2632391b6bef?showAssistant=true&showPreview=true",
       // Add your preview/custom domain here if needed
     ],
     methods: ["GET", "POST", "PUT", "DELETE"],
